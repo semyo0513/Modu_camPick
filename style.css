@@ -124,7 +124,10 @@ button, input, select { font-family: inherit; }
   align-items: center;
   justify-content: center;
   user-select: none;
-  touch-action: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: pan-y; /* 휴대폰에서 화면 위를 밀어 페이지를 스크롤할 수 있게 */
+  max-height: 80vh;
   cursor: crosshair;
 }
 
@@ -133,7 +136,7 @@ button, input, select { font-family: inherit; }
   width: 100%;
   height: 100%;
 }
-#video {
+#video, #freezeFrame {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -143,7 +146,8 @@ button, input, select { font-family: inherit; }
   transition: transform .2s ease;
   background: #000;
 }
-#video.is-unmirrored { transform: scaleX(1); }
+#freezeFrame[hidden] { display: none; }
+#video.is-unmirrored, #freezeFrame.is-unmirrored { transform: scaleX(1); }
 
 #overlay {
   position: absolute;
@@ -243,6 +247,41 @@ button, input, select { font-family: inherit; }
   z-index: 10;
 }
 .touch-notice strong { color: var(--cyan); }
+
+/* 카메라 전환 버튼 */
+.switch-camera-btn {
+  position: absolute;
+  bottom: 14px;
+  right: 14px;
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 1px solid var(--cyan);
+  background: rgba(11, 14, 20, 0.88);
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  z-index: 12;
+}
+.switch-camera-btn[hidden] { display: none; }
+
+.low-count-alert {
+  position: absolute;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: none;
+  width: max-content;
+  max-width: calc(100% - 28px);
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: rgba(11, 14, 20, 0.88);
+  border: 1px solid rgba(245, 185, 66, 0.5);
+  font-size: 12px;
+  pointer-events: none;
+  z-index: 10;
+}
 
 /* 결과 패널 */
 .result-panel {
@@ -355,7 +394,29 @@ button, input, select { font-family: inherit; }
   color: var(--gold);
 }
 
-/* 교실 30명 도구 상자 */
+/* 학급 스캔 */
+.scan-row {
+  display: grid;
+  grid-template-columns: 1fr 88px;
+  gap: 8px;
+  align-items: end;
+}
+.scan-row input { width: 100%; text-align: center; }
+.scan-btn {
+  min-height: 48px;
+  border: none;
+  border-radius: 10px;
+  background: var(--cyan);
+  color: var(--bg);
+  font-size: 15px;
+  font-weight: 900;
+  cursor: pointer;
+}
+.scan-btn:disabled { opacity: .7; cursor: progress; }
+.scan-status { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink); }
+.scan-status:empty { display: none; }
+
+/* 좌석 도구 상자 */
 .tool-box {
   background: var(--panel-2);
   border: 1px solid rgba(79, 209, 197, 0.25);
@@ -586,4 +647,22 @@ button, input, select { font-family: inherit; }
   width: 100vw; height: 100vh;
   pointer-events: none;
   z-index: 998;
+}
+
+/* ---------- 휴대폰 ---------- */
+@media (max-width: 640px) {
+  .topbar { flex-wrap: wrap; gap: 10px; padding: 10px 14px; }
+  .mode-switch { margin-left: 0; order: 3; width: 100%; }
+  .mode-btn { flex: 1; padding: 8px 6px; }
+  .brand { flex: 1; }
+  .brand-title { font-size: 20px; }
+  .icon-btn { padding: 8px 10px; font-size: 11px; }
+  .stage { padding: 12px; }
+  .mode-panel.is-active { grid-template-columns: minmax(0, 1fr); }
+  .viewport-container { max-height: 70vh; }
+  .fps-counter { display: none; }
+  .camera-status { max-width: calc(100% - 130px); font-size: 11px; }
+  .touch-notice { bottom: 10px; left: 10px; padding: 6px 10px; font-size: 10px; max-width: calc(100% - 160px); border-radius: 12px; }
+  .switch-camera-btn { bottom: 10px; right: 10px; }
+  .field select, .field input[type="number"] { font-size: 16px; } /* iOS 자동 확대 방지 */
 }

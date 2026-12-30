@@ -1,194 +1,217 @@
 /* ============================================================
-   tracker.js · 얼굴 트래킹, 지수평활 필터 및 상태 머신
-   - 연속 3프레임 이상 탐지 시 "확정 얼굴"로 승격
-   - 6프레임(약 0.1~0.2초) 매칭 실패 시 즉시 소멸하여 잔상 제거
-   - 지수평활 필터 (새 값 0.4 : 이전 값 0.6)
-   - 결석자/추첨 제외(isExcluded) 토글 지원
-   - 교실 30명 좌석 일괄 배치 & 빈자리 자동 채우기 지원
+   tracker.js · 얼굴 박스 관리
+   - 실시간: 탐지 결과가 불규칙한 간격으로 오므로 "시간" 기준으로 소멸
+   - 학급 스캔: 스캔 결과로 명단을 확정하고 위치를 고정
+   - 재스캔 시 기존 번호와 결석 표시 유지
    ============================================================ */
+
+const CONFIRM_HITS = 2;
+const EXPIRE_MS = 2000;
+const EXPIRE_MISSES = 3;
+const FOLLOW_MS = 120; // 박스가 새 위치를 따라가는 시간 상수
+const GRID_COLS = 6;
+
+const center = (b) => ({ x: b.x + b.w / 2, y: b.y + b.h / 2 });
+const distance = (a, b) => {
+  const ca = center(a);
+  const cb = center(b);
+  return Math.hypot(ca.x - cb.x, ca.y - cb.y);
+};
+const toBox = ({ x, y, w, h }) => ({ x, y, w, h });
 
 export class FaceTracker {
   constructor() {
-    this.tracks = [];
-    this.nextId = 1;
-    this.isLocked = false;
-  }
-
-  // AI 탐지 결과와 기존 트랙 매칭 및 갱신
-  update(detections) {
-    if (this.isLocked) return;
-
-    const usedIndices = new Set();
-
-    // 1. 기존 트랙 위치 보정
-    this.tracks.forEach((track) => {
-      if (track.isManual) return; // 수동 박스는 보존
-
-      let bestIdx = -1;
-      let bestDist = Infinity;
-
-      detections.forEach((det, idx) => {
-        if (usedIndices.has(idx)) return;
-        const dist = Math.hypot(
-          (det.x + det.w / 2) - (track.box.x + track.box.w / 2),
-          (det.y + det.h / 2) - (track.box.y + track.box.h / 2)
-        );
-        const maxDist = Math.max(track.box.w, track.box.h) * 0.9;
-        if (dist < maxDist && dist < bestDist) {
-          bestDist = dist;
-          bestIdx = idx;
-        }
-      });
-
-      if (bestIdx !== -1) {
-        const matched = detections[bestIdx];
-        // 지수평활 필터
-        track.box.x = track.box.x * 0.6 + matched.x * 0.4;
-        track.box.y = track.box.y * 0.6 + matched.y * 0.4;
-        track.box.w = track.box.w * 0.6 + matched.w * 0.4;
-        track.box.h = track.box.h * 0.6 + matched.h * 0.4;
-        track.keypoints = matched.keypoints;
-        track.matchedFrames++;
-        track.missedFrames = 0;
-        usedIndices.add(bestIdx);
-      } else {
-        track.missedFrames++;
-      }
-    });
-
-    // 2. 새로운 얼굴 트랙 등록
-    detections.forEach((det, idx) => {
-      if (usedIndices.has(idx)) return;
-      this.tracks.push({
-        id: this.nextId++,
-        box: { x: det.x, y: det.y, w: det.w, h: det.h },
-        matchedFrames: 1,
-        missedFrames: 0,
-        isManual: false,
-        isExcluded: false,
-        keypoints: det.keypoints
-      });
-    });
-
-    // 3. 소멸 조건: 6프레임 매칭 실패 시 즉각 제거 (잔상 제거)
-    this.tracks = this.tracks.filter(
-      (t) => t.isManual || t.missedFrames <= 6
-    );
-  }
-
-  // 연속 3프레임 이상 탐지된 확정 얼굴 목록 반환
-  getConfirmedTracks() {
-    return this.tracks.filter(
-      (t) => (t.isManual || t.matchedFrames >= 3)
-    );
-  }
-
-  // 추첨 가능한 후보 목록 (확정 얼굴 중 결석/제외자 제외)
-  getRaffleCandidates() {
-    return this.getConfirmedTracks().filter((t) => !t.isExcluded);
-  }
-
-  // 특정 ID의 결석/제외 상태 토글
-  toggleExclusion(id) {
-    const track = this.tracks.find((t) => t.id === id);
-    if (track) {
-      track.isExcluded = !track.isExcluded;
-      return track.isExcluded;
-    }
-    return false;
-  }
-
-  // 수동 얼굴 박스 추가
-  addManualTrack(x, y, w, h) {
-    this.tracks.push({
-      id: this.nextId++,
-      box: { x, y, w, h },
-      matchedFrames: 10,
-      missedFrames: 0,
-      isManual: true,
-      isExcluded: false,
-      keypoints: []
-    });
-  }
-
-  // 특정 위치에 근접한 박스 삭제
-  removeAt(x, y, radius = 40) {
-    const idx = this.tracks.findIndex((t) => {
-      const cx = t.box.x + t.box.w / 2;
-      const cy = t.box.y + t.box.h / 2;
-      return Math.hypot(x - cx, y - cy) < Math.max(t.box.w, t.box.h, radius);
-    });
-    if (idx !== -1) {
-      this.tracks.splice(idx, 1);
-      return true;
-    }
-    return false;
-  }
-
-  // 교실 30명 좌석 일괄 배치 (5행 6열 원근 그리드)
-  create30Grid(videoW, videoH) {
-    this.tracks = [];
-    this.nextId = 1;
-    const rows = 5;
-    const cols = 6;
-
-    for (let r = 0; r < rows; r++) {
-      const boxW = videoW * (0.045 + (r / 4) * 0.025);
-      const boxH = videoH * (0.065 + (r / 4) * 0.035);
-      const y = videoH * 0.16 + (r / 4) * (videoH * 0.64) - boxH / 2;
-
-      for (let c = 0; c < cols; c++) {
-        const x = videoW * 0.08 + (c / 5) * (videoW * 0.84) - boxW / 2;
-        this.addManualTrack(x, y, boxW, boxH);
-      }
-    }
-    this.isLocked = true;
-  }
-
-  // 미인식 빈자리 30명 채우기
-  fillTo30(videoW, videoH) {
-    const confirmed = this.getConfirmedTracks();
-    if (confirmed.length >= 30) return false;
-
-    const rows = 5;
-    const cols = 6;
-    const candidates = [];
-
-    for (let r = 0; r < rows; r++) {
-      const boxW = videoW * (0.045 + (r / 4) * 0.025);
-      const boxH = videoH * (0.065 + (r / 4) * 0.035);
-      const y = videoH * 0.16 + (r / 4) * (videoH * 0.64) - boxH / 2;
-      for (let c = 0; c < cols; c++) {
-        const x = videoW * 0.08 + (c / 5) * (videoW * 0.84) - boxW / 2;
-        candidates.push({ x, y, w: boxW, h: boxH });
-      }
-    }
-
-    // 기존 박스와 거리가 먼 빈 슬롯 우선 채우기
-    const scored = candidates.map((cand) => {
-      let minDist = Infinity;
-      const cx = cand.x + cand.w / 2;
-      const cy = cand.y + cand.h / 2;
-      confirmed.forEach((t) => {
-        const dist = Math.hypot(cx - (t.box.x + t.box.w / 2), cy - (t.box.y + t.box.h / 2));
-        if (dist < minDist) minDist = dist;
-      });
-      return { cand, minDist };
-    });
-    scored.sort((a, b) => b.minDist - a.minDist);
-
-    const needed = 30 - confirmed.length;
-    for (let i = 0; i < needed && i < scored.length; i++) {
-      const c = scored[i].cand;
-      this.addManualTrack(c.x, c.y, c.w, c.h);
-    }
-    this.isLocked = true;
-    return true;
+    this.clear();
   }
 
   clear() {
     this.tracks = [];
     this.nextId = 1;
     this.isLocked = false;
+    this.hasRoster = false; // 스캔/일괄배치로 번호가 확정된 상태인지
+  }
+
+  createTrack(box, extra = {}) {
+    return {
+      id: this.nextId++,
+      box: toBox(box),
+      target: toBox(box),
+      hits: 1,
+      misses: 0,
+      lastSeen: performance.now(),
+      isManual: false,
+      isPlaceholder: false, // 좌석 배치 도구가 만든 빈자리 박스
+      isExcluded: false,
+      thumb: null,
+      ...extra
+    };
+  }
+
+  // 가까운 쌍부터 1:1로 짝지어 [트랙, 탐지] 목록을 돌려준다
+  matchPairs(detections, reach) {
+    const pairs = [];
+    this.tracks.forEach((track) => {
+      detections.forEach((det) => {
+        const dist = distance(track.target, det);
+        if (dist < Math.max(track.target.w, track.target.h, det.w) * reach) pairs.push({ track, det, dist });
+      });
+    });
+    pairs.sort((a, b) => a.dist - b.dist);
+
+    const matches = new Map();
+    const usedDets = new Set();
+    for (const { track, det } of pairs) {
+      if (matches.has(track) || usedDets.has(det)) continue;
+      matches.set(track, det);
+      usedDets.add(det);
+    }
+    return { matches, unmatched: detections.filter((d) => !usedDets.has(d)) };
+  }
+
+  // 실시간 탐지 결과 반영
+  update(detections) {
+    if (this.isLocked) return;
+    const now = performance.now();
+    const { matches, unmatched } = this.matchPairs(detections, 0.9);
+
+    this.tracks.forEach((track) => {
+      const det = matches.get(track);
+      if (track.isManual) return; // 수동 박스는 그대로 두되 중복 생성만 막는다
+      if (det) {
+        track.target = toBox(det);
+        track.hits++;
+        track.misses = 0;
+        track.lastSeen = now;
+      } else {
+        track.misses++;
+      }
+    });
+    unmatched.forEach((det) => this.tracks.push(this.createTrack(det)));
+    this.tracks = this.tracks.filter(
+      (t) => t.isManual || t.misses < EXPIRE_MISSES || now - t.lastSeen < EXPIRE_MS
+    );
+  }
+
+  // 매 화면 프레임마다 박스를 목표 위치로 부드럽게 이동
+  animate(dt) {
+    const k = 1 - Math.exp(-dt / FOLLOW_MS);
+    this.tracks.forEach(({ box, target }) => {
+      for (const key of ["x", "y", "w", "h"]) box[key] += (target[key] - box[key]) * k;
+    });
+  }
+
+  // 스캔 결과로 명단 확정
+  applyScan(faces, isMirror) {
+    const keepIds = this.hasRoster;
+    const { matches, unmatched } = this.matchPairs(faces, 0.9);
+
+    // 직접 터치해 추가한 학생은 남기고, 자동으로 채운 빈자리는 스캔 결과로 대체한다
+    this.tracks = this.tracks.filter((t) => matches.has(t) || (t.isManual && !t.isPlaceholder));
+    matches.forEach((face, track) => {
+      track.box = toBox(face);
+      track.target = toBox(face);
+      track.thumb = face.thumb;
+      track.hits = CONFIRM_HITS;
+      track.isManual = false;
+      track.isPlaceholder = false;
+    });
+    const added = unmatched.map((face) =>
+      this.createTrack(face, { id: 0, hits: CONFIRM_HITS, thumb: face.thumb })
+    );
+    this.tracks.push(...added);
+
+    // 첫 스캔이면 전체를, 재스캔이면 새로 찾은 학생만 좌석 순서대로 번호를 매긴다
+    if (!keepIds) this.nextId = 1;
+    else this.nextId = Math.max(0, ...this.tracks.map((t) => t.id)) + 1;
+    this.sortBySeat(keepIds ? added : this.tracks, isMirror).forEach((t) => (t.id = this.nextId++));
+
+    this.hasRoster = true;
+    this.isLocked = true;
+  }
+
+  // 화면 위→아래 줄, 같은 줄에서는 화면 왼쪽→오른쪽
+  sortBySeat(tracks, isMirror) {
+    const rows = [];
+    const sorted = [...tracks].sort((a, b) => center(a.box).y - center(b.box).y);
+    for (const track of sorted) {
+      const row = rows[rows.length - 1];
+      if (row && center(track.box).y - center(row[0].box).y < row[0].box.h * 0.8) row.push(track);
+      else rows.push([track]);
+    }
+    const dir = isMirror ? -1 : 1;
+    return rows.flatMap((row) => row.sort((a, b) => dir * (a.box.x - b.box.x)));
+  }
+
+  getConfirmedTracks() {
+    return this.tracks.filter((t) => t.isManual || t.hits >= CONFIRM_HITS);
+  }
+
+  getRaffleCandidates() {
+    return this.getConfirmedTracks().filter((t) => !t.isExcluded);
+  }
+
+  addManualTrack(x, y, w, h, isPlaceholder = false) {
+    this.tracks.push(this.createTrack({ x, y, w, h }, { isManual: true, isPlaceholder }));
+  }
+
+  // 터치 지점의 박스. 작은 박스도 손가락으로 누를 수 있도록 minRadius를 보장하되
+  // 옆 학생과 겹치면 가장 가까운 쪽을 고른다.
+  findAt(x, y, minRadius) {
+    let best = null;
+    let bestDist = Infinity;
+    this.getConfirmedTracks().forEach((track) => {
+      const c = center(track.box);
+      const dist = Math.hypot(x - c.x, y - c.y);
+      const reach = Math.max(track.box.w * 0.7, track.box.h * 0.7, minRadius);
+      if (dist < reach && dist < bestDist) {
+        best = track;
+        bestDist = dist;
+      }
+    });
+    return best;
+  }
+
+  remove(track) {
+    this.tracks = this.tracks.filter((t) => t !== track);
+  }
+
+  // 원근감을 반영한 좌석 배열 (앞줄은 크게, 뒷줄은 작게)
+  seatSlots(count, videoW, videoH) {
+    const rows = Math.ceil(count / GRID_COLS);
+    return Array.from({ length: count }, (_, i) => {
+      const depth = rows > 1 ? Math.floor(i / GRID_COLS) / (rows - 1) : 0.5;
+      const w = videoW * (0.045 + depth * 0.025);
+      const h = videoH * (0.065 + depth * 0.035);
+      return {
+        x: videoW * (0.08 + ((i % GRID_COLS) / (GRID_COLS - 1)) * 0.84) - w / 2,
+        y: videoH * (0.16 + depth * 0.64) - h / 2,
+        w,
+        h
+      };
+    });
+  }
+
+  createGrid(count, videoW, videoH) {
+    this.clear();
+    this.seatSlots(count, videoW, videoH).forEach((s) => this.addManualTrack(s.x, s.y, s.w, s.h, true));
+    this.hasRoster = true;
+    this.isLocked = true;
+  }
+
+  // 기존 박스에서 먼 빈자리부터 채워 count명을 만든다
+  fillTo(count, videoW, videoH) {
+    const confirmed = this.getConfirmedTracks();
+    const needed = count - confirmed.length;
+    if (needed <= 0) return false;
+
+    const slots = this.seatSlots(count, videoW, videoH)
+      .map((slot) => ({ slot, gap: Math.min(...confirmed.map((t) => distance(slot, t.box)), Infinity) }))
+      .sort((a, b) => b.gap - a.gap)
+      .slice(0, needed);
+    this.tracks = confirmed;
+    slots.forEach(({ slot }) => this.addManualTrack(slot.x, slot.y, slot.w, slot.h, true));
+    this.hasRoster = true;
+    this.isLocked = true;
+    return true;
   }
 }

@@ -1,6 +1,6 @@
 /* ============================================================
    app.js · 메인 애플리케이션 오케스트레이터 (ES Module)
-   - 모듈 결합: detector, tracker, raffle, audio
+   - 모듈 결합: camera, detector, scanner, tracker, raffle, manual, audio
    - 뷰포트 좌표계 1:1 정합 렌더링
    - 박진감 넘치는 룰렛 애니메이션 화면 갱신
    - 전자칠판 터치 제어 및 현장 튜닝 연동
@@ -10,6 +10,9 @@ import { soundFx } from "./js/audio.js";
 import { FaceDetectionEngine } from "./js/detector.js";
 import { FaceTracker } from "./js/tracker.js";
 import { raffleEngine } from "./js/raffle.js";
+import { CameraController, describeCameraError, facingFromLabel } from "./js/camera.js";
+import { scanClass, cropFace } from "./js/scanner.js";
+import { initManualMode } from "./js/manual.js";
 
 // 해상도 모드별 프리셋
 const RESOLUTION_PRESETS = {
@@ -19,15 +22,20 @@ const RESOLUTION_PRESETS = {
   max: { width: 3840, height: 2160, label: "4K" }
 };
 
+const LONG_PRESS_MS = 500;
+const TAP_SLOP_PX = 12;
+
 class App {
   constructor() {
     this.detector = new FaceDetectionEngine();
     this.tracker = new FaceTracker();
 
-    this.stream = null;
-    this.animationFrameId = null;
-    this.isRunning = false;
-    this.isDrawing = false;
+    this.isDrawing = false; // 추첨 연출 중 또는 결과 표시 중
+    this.isScanning = false;
+    this.isDetecting = false; // 실시간 탐지 요청이 처리 중인지
+    this.isCameraMode = true;
+    this.viewToken = 0; // 카메라/명단이 바뀌면 증가. 이전 탐지 결과를 버리는 데 사용
+    this.isFrozen = false;
 
     // 화면 정합 좌표계
     this.videoWidth = 0;
@@ -39,12 +47,15 @@ class App {
     this.isMirror = true;
 
     // 성능 및 프레임 제어
-    this.frameCounter = 0;
+    this.nextDetectAt = 0;
+    this.lastFrameTime = performance.now();
     this.fpsFrames = 0;
     this.lastFpsTime = performance.now();
 
     // DOM 캐싱
     this.initDom();
+    this.camera = new CameraController(this.video);
+    this.frameCanvas = document.createElement("canvas");
     this.initEventListeners();
   }
 
@@ -56,6 +67,7 @@ class App {
     this.video = this.$("video");
     this.overlay = this.$("overlay");
     this.overlayCtx = this.overlay.getContext("2d");
+    this.freezeCanvas = this.$("freezeFrame");
     this.viewportContainer = this.$("viewportContainer");
     this.flashOverlay = this.$("flashOverlay");
 
@@ -67,17 +79,21 @@ class App {
 
     this.deviceSelect = this.$("deviceSelect");
     this.resolutionSelect = this.$("resolutionSelect");
+    this.switchCameraBtn = this.$("switchCameraBtn");
+    this.scanBtn = this.$("scanBtn");
+    this.scanStatus = this.$("scanStatus");
+    this.expectedCount = this.$("expectedCount");
     this.mirrorToggleBtn = this.$("mirrorToggleBtn");
     this.lockPositionsBtn = this.$("lockPositionsBtn");
     this.muteToggleBtn = this.$("muteToggleBtn");
 
-    this.fill30Btn = this.$("fill30Btn");
-    this.grid30Btn = this.$("grid30Btn");
+    this.fillBtn = this.$("fillBtn");
+    this.gridBtn = this.$("gridBtn");
     this.clearAllFacesBtn = this.$("clearAllFacesBtn");
 
     this.confidenceSlider = this.$("confidenceSlider");
     this.confidenceVal = this.$("confidenceVal");
-    this.tileSelect = this.$("tileSelect");
+    this.detailSelect = this.$("detailSelect");
     this.speedSelect = this.$("speedSelect");
     this.preprocessBright = this.$("preprocessBright");
 
@@ -97,6 +113,9 @@ class App {
 
     this.videoWidth = this.video.videoWidth;
     this.videoHeight = this.video.videoHeight;
+
+    // 세로로 든 휴대폰에서도 화면이 작아지지 않도록 영상 비율에 맞춘다
+    this.viewportContainer.style.aspectRatio = `${this.videoWidth} / ${this.videoHeight}`;
 
     const containerW = this.viewportContainer.clientWidth;
     const containerH = this.viewportContainer.clientHeight;
@@ -131,51 +150,67 @@ class App {
     this.confettiCanvas.height = window.innerHeight;
   }
 
-  /* ---------- [2] 카메라 시작 & 제어 ---------- */
-  async startCamera(deviceId) {
-    if (this.stream) {
-      this.stream.getTracks().forEach((t) => t.stop());
-    }
-    if (this.animationFrameId) {
-      cancelAnimationFrame(this.animationFrameId);
-      this.animationFrameId = null;
-    }
-
+  /* ---------- [2] 카메라 시작 & 전환 ---------- */
+  // target: { deviceId } 또는 { facing }. 생략하면 현재 카메라를 다시 연다.
+  async startCamera(target = this.currentCameraTarget()) {
+    const previous = this.currentCameraTarget();
+    const previousDevice = this.camera.deviceId;
     const preset = RESOLUTION_PRESETS[this.resolutionSelect.value] || RESOLUTION_PRESETS.standard;
-    const constraints = {
-      audio: false,
-      video: {
-        deviceId: deviceId ? { exact: deviceId } : undefined,
-        width: { ideal: preset.width },
-        height: { ideal: preset.height },
-        frameRate: { ideal: 30 },
-        facingMode: deviceId ? undefined : "environment"
-      }
-    };
+    const size = { width: preset.width, height: preset.height };
 
+    this.resetRoster();
+    this.setCameraStatus(false, "카메라 연결 중…");
     try {
-      this.setCameraStatus(false, "카메라 연결 중…");
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      this.stream = stream;
-      this.video.srcObject = stream;
-
-      await this.video.play();
-      this.alignCanvas();
-
-      const track = stream.getVideoTracks()[0];
-      const settings = track.getSettings();
-      this.setCameraStatus(
-        true,
-        `준비 완료 · ${settings.width || this.video.videoWidth}×${settings.height || this.video.videoHeight} (${preset.label})`
-      );
-
-      await this.populateDevices();
-      this.isRunning = true;
-      this.animationFrameId = requestAnimationFrame(() => this.mainLoop());
+      await this.camera.refreshDevices();
+      if (!(await this.camera.open({ ...target, ...size }))) return; // 더 새로운 요청이 진행 중
     } catch (err) {
       console.error(err);
-      this.setCameraStatus(false, "카메라를 시작할 수 없습니다. 권한을 확인해주세요.");
+      const message = describeCameraError(err);
+      this.setCameraStatus(false, message);
+      if (!previousDevice || target.deviceId === previousDevice) return;
+      // 전환에 실패하면 쓰던 카메라로 돌아간다
+      try {
+        if (!(await this.camera.open({ ...previous, ...size }))) return;
+      } catch (restoreErr) {
+        console.error(restoreErr);
+        this.setCameraStatus(false, describeCameraError(restoreErr));
+        return;
+      }
+      alert(`${message} 이전 카메라로 돌아갑니다.`);
     }
+
+    // 전면은 거울처럼, 후면은 실제 방향대로. 알 수 없는 웹캠은 현재 설정 유지
+    if (this.camera.facing && this.camera.deviceId !== previousDevice) {
+      this.setMirror(this.camera.facing === "user");
+    }
+    if (this.camera.facing) localStorage.setItem("cfg_facing", this.camera.facing);
+
+    this.alignCanvas();
+    this.setCameraStatus(true, this.describeCamera());
+    await this.populateDevices();
+  }
+
+  currentCameraTarget() {
+    if (this.camera.deviceId) return { deviceId: this.camera.deviceId };
+    return { facing: localStorage.getItem("cfg_facing") || "environment" };
+  }
+
+  describeCamera() {
+    const name = { user: "전면", environment: "후면" }[this.camera.facing];
+    const size = `${this.video.videoWidth}×${this.video.videoHeight}`;
+    return this.detector.isReady
+      ? `준비 완료 · ${name ? `${name} ` : ""}${size}`
+      : `AI 엔진 준비 중… · ${size}`;
+  }
+
+  async switchCamera() {
+    if (this.isDrawing) return;
+    const target = this.camera.nextTarget();
+    if (!target) {
+      alert("전환할 수 있는 다른 카메라가 없습니다.");
+      return;
+    }
+    await this.startCamera(target);
   }
 
   setCameraStatus(ready, text) {
@@ -183,50 +218,184 @@ class App {
     this.cameraStatusText.textContent = text;
   }
 
+  // 목록을 다시 만들고, 실제로 켜진 카메라를 선택 상태로 표시한다
   async populateDevices() {
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const cams = devices.filter((d) => d.kind === "videoinput");
-      this.deviceSelect.innerHTML = "";
-      cams.forEach((cam, i) => {
+    const cams = await this.camera.refreshDevices();
+    this.deviceSelect.replaceChildren(
+      ...cams.map((cam, i) => {
         const opt = document.createElement("option");
         opt.value = cam.deviceId;
-        opt.textContent = cam.label || `카메라 ${i + 1}`;
-        this.deviceSelect.appendChild(opt);
-      });
-    } catch (e) {}
+        const facing = facingFromLabel(cam.label);
+        const prefix = facing ? `[${facing === "user" ? "전면" : "후면"}] ` : "";
+        opt.textContent = prefix + (cam.label || `카메라 ${i + 1}`);
+        return opt;
+      })
+    );
+    if (this.camera.deviceId) this.deviceSelect.value = this.camera.deviceId;
+    this.switchCameraBtn.hidden = cams.length < 2;
   }
 
-  /* ---------- [3] 메인 루프 (탐지 + 보간 렌더링) ---------- */
-  mainLoop() {
-    if (!this.isRunning) return;
+  setMirror(isMirror) {
+    this.isMirror = isMirror;
+    this.video.classList.toggle("is-unmirrored", !isMirror);
+    this.freezeCanvas.classList.toggle("is-unmirrored", !isMirror);
+    this.mirrorToggleBtn.classList.toggle("is-active", isMirror);
+    this.mirrorToggleBtn.textContent = isMirror ? "↔️ 좌우 반전 ON" : "➡️ 좌우 반전 OFF";
+    this.renderViewfinder();
+  }
 
-    // FPS 계산
+  /* ---------- [3] 메인 루프 (렌더링 + 비동기 탐지) ---------- */
+  mainLoop(now) {
+    requestAnimationFrame((t) => this.mainLoop(t));
+
     this.fpsFrames++;
-    const now = performance.now();
     if (now - this.lastFpsTime >= 1000) {
       this.fpsNum.textContent = String(this.fpsFrames);
       this.fpsFrames = 0;
       this.lastFpsTime = now;
     }
+    const dt = now - this.lastFrameTime;
+    this.lastFrameTime = now;
 
-    // 추첨 중(isDrawing)이 아닐 때만 AI 탐지 수행
-    if (!this.isDrawing) {
-      this.frameCounter++;
-      // 3프레임마다 1회 탐지, 나머지 프레임은 부드러운 위치 보간 렌더링
-      if (this.frameCounter % 3 === 0) {
-        const detections = this.detector.detect(this.video);
-        this.tracker.update(detections);
-      }
-      this.renderViewfinder();
+    if (this.isDrawing || !this.isCameraMode) return;
+    this.runLiveDetection(now);
+    this.tracker.animate(dt);
+    this.renderViewfinder();
+    this.updateCounts();
+  }
+
+  async runLiveDetection(now) {
+    const canDetect =
+      this.detector.isReady && this.camera.track && this.video.readyState >= 2 && !document.hidden;
+    if (!canDetect || this.isDetecting || this.isScanning || this.tracker.isLocked || now < this.nextDetectAt) return;
+
+    this.isDetecting = true;
+    const token = this.viewToken;
+    const start = performance.now();
+    try {
+      const boxes = await this.detector.detectLive(this.captureFrame());
+      if (token === this.viewToken && !this.isDrawing && !this.isScanning) this.tracker.update(boxes);
+    } catch (err) {
+      console.warn("탐지 오류:", err);
+    } finally {
+      this.isDetecting = false;
+      // 탐지에 걸린 시간의 절반은 쉬어 발열과 배터리 소모를 줄인다
+      const end = performance.now();
+      this.nextDetectAt = end + Math.max(60, (end - start) / 2);
+    }
+  }
+
+  captureFrame() {
+    this.frameCanvas.width = this.video.videoWidth;
+    this.frameCanvas.height = this.video.videoHeight;
+    this.frameCanvas.getContext("2d", { willReadFrequently: true }).drawImage(this.video, 0, 0);
+    return this.frameCanvas;
+  }
+
+  updateCounts() {
+    const count = this.tracker.getConfirmedTracks().length;
+    this.faceCountNum.textContent = String(count);
+    const suggestScan = !this.tracker.isLocked && !this.isScanning && count > 0 && count < 5;
+    this.lowCountAlert.style.display = suggestScan ? "block" : "none";
+    this.updateDrawButtonState();
+  }
+
+  expectedValue() {
+    return Math.min(60, Math.max(1, Math.floor(Number(this.expectedCount.value)) || 30));
+  }
+
+  /* ---------- [3-1] 학급 스캔 ---------- */
+  async startScan() {
+    if (this.isScanning || this.isDrawing) return;
+    if (!this.detector.isReady || !this.camera.track || this.video.readyState < 2) {
+      alert("카메라와 AI 엔진이 준비된 뒤 다시 눌러주세요.");
+      return;
     }
 
-    const confirmed = this.tracker.getConfirmedTracks();
-    this.faceCountNum.textContent = String(confirmed.length);
-    this.lowCountAlert.style.display = confirmed.length > 0 && confirmed.length < 5 ? "block" : "none";
-    this.updateDrawButtonState();
+    if (this.video.videoWidth !== this.videoWidth || this.video.videoHeight !== this.videoHeight) {
+      this.resetRoster(); // 고정 화면을 보는 동안 휴대폰을 돌린 경우
+      this.alignCanvas();
+    }
+    this.unfreeze();
+    this.isScanning = true;
+    const token = ++this.viewToken;
+    this.scanBtn.disabled = true;
+    this.scanStatus.textContent = "카메라를 움직이지 말고 잠시 기다려주세요.";
+    this.setScanProgress("스캔 중… 0%");
 
-    this.animationFrameId = requestAnimationFrame(() => this.mainLoop());
+    try {
+      const result = await scanClass({
+        detector: this.detector,
+        captureFrame: () => this.captureFrame(),
+        isCancelled: () => token !== this.viewToken,
+        onProgress: ({ ratio, count }) => this.setScanProgress(`스캔 중… ${Math.round(ratio * 100)}% · ${count}명`)
+      });
+      if (!result) return; // 카메라 전환 등으로 취소됨
+
+      this.tracker.applyScan(result.faces, this.isMirror);
+      this.freeze(result.frame);
+      this.showScanSummary();
+    } catch (err) {
+      console.error(err);
+      this.scanStatus.textContent = "스캔에 실패했습니다. 다시 시도해주세요.";
+    } finally {
+      this.isScanning = false;
+      this.setScanProgress(null);
+      this.updateLockButton();
+    }
+  }
+
+  setScanProgress(text) {
+    this.scanBtn.disabled = text !== null;
+    this.scanBtn.textContent = text ?? (this.tracker.hasRoster ? "📸 다시 스캔" : "📸 학급 스캔");
+  }
+
+  showScanSummary() {
+    const found = this.tracker.getConfirmedTracks().length;
+    const expected = this.expectedValue();
+    let text = `${found}/${expected}명 인식.`;
+    if (found < expected) text += ` 빠진 ${expected - found}명은 화면에서 얼굴을 터치해 추가하세요.`;
+    else if (found > expected) text += ` ${found - expected}개가 더 잡혔습니다. 잘못된 박스를 터치해 지우세요.`;
+
+    const widths = this.tracker.tracks.map((t) => t.box.w).sort((a, b) => a - b);
+    if (found < expected && widths[Math.floor(widths.length * 0.1)] < 28) {
+      text += " 뒷줄 얼굴이 작게 보입니다. 카메라를 더 가까이 두거나 해상도를 높여보세요.";
+    }
+    this.scanStatus.textContent = text;
+  }
+
+  // 스캔한 장면을 멈춰 보여줘 손으로 든 휴대폰에서도 박스와 얼굴이 어긋나지 않게 한다
+  freeze(frame) {
+    this.freezeCanvas.width = frame.width;
+    this.freezeCanvas.height = frame.height;
+    this.freezeCanvas.getContext("2d").drawImage(frame, 0, 0);
+    this.freezeCanvas.hidden = false;
+    this.isFrozen = true;
+  }
+
+  unfreeze() {
+    this.freezeCanvas.hidden = true;
+    this.isFrozen = false;
+  }
+
+  updateLockButton() {
+    const locked = this.tracker.isLocked;
+    this.lockPositionsBtn.classList.toggle("is-locked", locked);
+    this.lockPositionsBtn.textContent = locked
+      ? this.isFrozen ? "▶️ 실시간으로 돌아가기" : "🔒 위치 고정됨 (해제)"
+      : "📌 위치 고정 (잠금)";
+  }
+
+  // 명단과 화면 고정을 모두 초기화하고, 진행 중인 탐지 결과를 무효화한다
+  resetRoster() {
+    this.viewToken++;
+    this.tracker.clear();
+    this.unfreeze();
+    this.updateLockButton();
+    this.scanStatus.textContent = "";
+    if (!this.isScanning) this.setScanProgress(null);
+    this.renderViewfinder();
+    this.updateCounts();
   }
 
   /* ---------- [4] 뷰파인더 렌더링 (룰렛 하이라이트 & 펄스) ---------- */
@@ -336,7 +505,7 @@ class App {
       return;
     }
 
-    this.isDrawing = true;
+    this.setDrawing(true);
     this.drawBtn.disabled = true;
     this.drawBtn.classList.add("is-drawing");
     this.drawBtn.textContent = "추첨 진행 중…";
@@ -369,11 +538,7 @@ class App {
   }
 
   showRaffleResults(winners) {
-    // 썸네일 생성을 위한 클린 프레임 캡처
-    const cleanCanvas = document.createElement("canvas");
-    cleanCanvas.width = this.videoWidth;
-    cleanCanvas.height = this.videoHeight;
-    cleanCanvas.getContext("2d").drawImage(this.video, 0, 0);
+    const frame = this.isFrozen ? this.freezeCanvas : this.captureFrame();
 
     this.resultList.innerHTML = "";
     winners.forEach((w, i) => {
@@ -381,9 +546,8 @@ class App {
       chip.className = "result-chip";
       chip.style.animationDelay = `${i * 120}ms`;
 
-      const thumbUrl = raffleEngine.cropThumbnail(cleanCanvas, w);
       const img = document.createElement("img");
-      img.src = thumbUrl;
+      img.src = (w.thumb || cropFace(frame, w.box)).toDataURL("image/jpeg", 0.9);
       img.alt = `발표자 ${w.id}번`;
       chip.appendChild(img);
 
@@ -411,7 +575,15 @@ class App {
     this.resetBtn.hidden = true;
     this.drawBtn.textContent = "추첨 시작";
     this.drawBtn.disabled = false;
-    this.isDrawing = false;
+    this.setDrawing(false);
+  }
+
+  // 추첨 중에는 명단이 바뀌는 조작을 막는다
+  setDrawing(isDrawing) {
+    this.isDrawing = isDrawing;
+    [this.scanBtn, this.deviceSelect, this.resolutionSelect, this.switchCameraBtn].forEach(
+      (el) => (el.disabled = isDrawing)
+    );
   }
 
   updateHistoryUI() {
@@ -464,26 +636,43 @@ class App {
   /* ---------- [7] UI 이벤트 리스너 바인딩 ---------- */
   initEventListeners() {
     window.addEventListener("resize", () => this.alignCanvas());
-    this.video.addEventListener("loadedmetadata", () => this.alignCanvas());
+    // 휴대폰을 돌리면 영상 크기가 바뀌어 기존 박스 좌표를 쓸 수 없다
+    this.video.addEventListener("resize", () => {
+      const changed = this.videoWidth && this.video.videoWidth !== this.videoWidth;
+      if (changed && !this.isDrawing && !this.isFrozen) this.resetRoster();
+      if (!this.isFrozen) this.alignCanvas();
+    });
     new ResizeObserver(() => this.alignCanvas()).observe(this.viewportContainer);
 
-    this.deviceSelect.addEventListener("change", () => this.startCamera(this.deviceSelect.value));
-    this.resolutionSelect.addEventListener("change", () => this.startCamera(this.deviceSelect.value || undefined));
-
-    // 미러링 토글
-    this.mirrorToggleBtn.addEventListener("click", () => {
-      this.isMirror = !this.isMirror;
-      this.video.classList.toggle("is-unmirrored", !this.isMirror);
-      this.mirrorToggleBtn.classList.toggle("is-active", this.isMirror);
-      this.mirrorToggleBtn.textContent = this.isMirror ? "↔️ 좌우 반전 ON" : "➡️ 좌우 반전 OFF";
-      this.renderViewfinder();
+    this.deviceSelect.addEventListener("change", () => this.startCamera({ deviceId: this.deviceSelect.value }));
+    this.resolutionSelect.addEventListener("change", () => this.startCamera());
+    this.switchCameraBtn.addEventListener("click", () => this.switchCamera());
+    navigator.mediaDevices?.addEventListener?.("devicechange", () => this.populateDevices());
+    document.addEventListener("visibilitychange", () => {
+      // 휴대폰은 화면을 벗어나면 카메라를 끊는 경우가 있다
+      if (!document.hidden && !this.isDrawing && this.camera.track?.readyState === "ended") this.startCamera();
     });
 
-    // 위치 고정 토글
+    // 학급 스캔
+    this.scanBtn.addEventListener("click", () => this.startScan());
+    this.expectedCount.addEventListener("change", () => {
+      this.expectedCount.value = String(this.expectedValue());
+      localStorage.setItem("cfg_expected", this.expectedCount.value);
+    });
+
+    this.mirrorToggleBtn.addEventListener("click", () => this.setMirror(!this.isMirror));
+
+    // 위치 고정 토글 (스캔 화면이 고정된 상태면 실시간으로 복귀)
     this.lockPositionsBtn.addEventListener("click", () => {
+      if (this.isScanning || this.isDrawing) return;
+      if (this.isFrozen) {
+        this.resetRoster();
+        this.alignCanvas();
+        return;
+      }
+      this.viewToken++;
       this.tracker.isLocked = !this.tracker.isLocked;
-      this.lockPositionsBtn.classList.toggle("is-locked", this.tracker.isLocked);
-      this.lockPositionsBtn.textContent = this.tracker.isLocked ? "🔒 위치 고정됨 (해제)" : "📌 위치 고정 (잠금)";
+      this.updateLockButton();
     });
 
     // 음소거 토글
@@ -493,93 +682,45 @@ class App {
       this.muteToggleBtn.textContent = isMuted ? "🔇 소리 OFF" : "🔊 소리 ON";
     });
 
-    // 30명 일괄 배치
-    this.grid30Btn.addEventListener("click", () => {
-      this.tracker.create30Grid(this.videoWidth || 1920, this.videoHeight || 1080);
-      this.lockPositionsBtn.classList.add("is-locked");
-      this.lockPositionsBtn.textContent = "🔒 위치 고정됨 (해제)";
-      this.renderViewfinder();
-      this.faceCountNum.textContent = "30";
-      this.updateDrawButtonState();
+    // 좌석 일괄 배치
+    this.gridBtn.addEventListener("click", () => {
+      if (this.isScanning || this.isDrawing) return;
+      this.viewToken++;
+      this.tracker.createGrid(this.expectedValue(), this.videoWidth || 1920, this.videoHeight || 1080);
+      this.updateLockButton();
     });
 
-    // 30명 자동 채우기
-    this.fill30Btn.addEventListener("click", () => {
-      const added = this.tracker.fillTo30(this.videoWidth || 1920, this.videoHeight || 1080);
-      if (!added) alert("이미 30명 이상 등록되어 있습니다.");
-      this.lockPositionsBtn.classList.add("is-locked");
-      this.lockPositionsBtn.textContent = "🔒 위치 고정됨 (해제)";
-      this.renderViewfinder();
-      this.faceCountNum.textContent = String(this.tracker.getConfirmedTracks().length);
-      this.updateDrawButtonState();
+    // 빈자리 자동 채우기
+    this.fillBtn.addEventListener("click", () => {
+      if (this.isScanning || this.isDrawing) return;
+      const expected = this.expectedValue();
+      this.viewToken++;
+      if (!this.tracker.fillTo(expected, this.videoWidth || 1920, this.videoHeight || 1080)) {
+        alert(`이미 ${expected}명 이상 등록되어 있습니다.`);
+      }
+      this.updateLockButton();
     });
 
     // 전체 초기화
     this.clearAllFacesBtn.addEventListener("click", () => {
-      this.tracker.clear();
-      this.lockPositionsBtn.classList.remove("is-locked");
-      this.lockPositionsBtn.textContent = "📌 위치 고정 (잠금)";
-      this.renderViewfinder();
-      this.faceCountNum.textContent = "0";
-      this.updateDrawButtonState();
+      if (this.isScanning || this.isDrawing) return;
+      this.resetRoster();
+      this.alignCanvas();
     });
 
-    // 뷰포트 터치/클릭 (추가, 삭제, 결석자 토글)
-    this.viewportContainer.addEventListener("pointerdown", (e) => {
-      if (this.isDrawing) return;
-
-      const rect = this.overlay.getBoundingClientRect();
-      const clickX = e.clientX - rect.left;
-      const clickY = e.clientY - rect.top;
-
-      if (clickX < 0 || clickX > rect.width || clickY < 0 || clickY > rect.height) return;
-
-      let targetX = this.isMirror ? (this.displayWidth - clickX) / this.scaleX : clickX / this.scaleX;
-      let targetY = clickY / this.scaleY;
-
-      // Shift+클릭 시 결석/추첨 제외 토글
-      if (e.shiftKey) {
-        const hit = this.tracker.tracks.find((t) => {
-          const cx = t.box.x + t.box.w / 2;
-          const cy = t.box.y + t.box.h / 2;
-          return Math.hypot(targetX - cx, targetY - cy) < Math.max(t.box.w, t.box.h, 40);
-        });
-        if (hit) {
-          this.tracker.toggleExclusion(hit.id);
-          this.renderViewfinder();
-          return;
-        }
-      }
-
-      // 일반 터치: 기존 박스 삭제 or 새 박스 생성
-      const removed = this.tracker.removeAt(targetX, targetY);
-      if (!removed) {
-        const defW = (this.videoWidth || 1920) * 0.065;
-        const defH = (this.videoHeight || 1080) * 0.09;
-        this.tracker.addManualTrack(
-          Math.max(0, Math.min(targetX - defW / 2, this.videoWidth - defW)),
-          Math.max(0, Math.min(targetY - defH / 2, this.videoHeight - defH)),
-          defW,
-          defH
-        );
-      }
-
-      this.renderViewfinder();
-      this.faceCountNum.textContent = String(this.tracker.getConfirmedTracks().length);
-      this.updateDrawButtonState();
-    });
+    this.initViewportGestures();
 
     // 튜닝 파라미터 리스너
     this.confidenceSlider.addEventListener("input", () => {
       const val = parseFloat(this.confidenceSlider.value);
       this.confidenceVal.textContent = val.toFixed(2);
-      this.detector.setConfidence(val);
+      this.detector.setConfidence(val).catch((err) => console.warn("민감도 변경 실패:", err));
       localStorage.setItem("cfg_confidence", String(val));
     });
 
-    this.tileSelect.addEventListener("change", () => {
-      this.detector.tileMode = this.tileSelect.value;
-      localStorage.setItem("cfg_tile", this.tileSelect.value);
+    this.detailSelect.addEventListener("change", () => {
+      this.detector.detail = this.detailSelect.value;
+      localStorage.setItem("cfg_detail", this.detailSelect.value);
     });
 
     this.speedSelect.addEventListener("change", () => {
@@ -607,9 +748,80 @@ class App {
       else document.exitFullscreen?.();
     });
 
+    initManualMode({
+      stepInput: (input, delta) => this.stepInput(input, delta),
+      onComplete: () => this.fireConfetti()
+    });
+
     // 모드 전환
     this.$("modeCameraBtn").addEventListener("click", () => this.setMode("camera"));
     this.$("modeManualBtn").addEventListener("click", () => this.setMode("manual"));
+  }
+
+  /* 화면 터치: 짧게 누르면 추가/삭제, 길게 누르거나 Shift+클릭하면 결석 전환.
+     손을 떼는 시점에 판정해, 휴대폰에서 화면을 스크롤할 때 박스가 생기지 않게 한다. */
+  initViewportGestures() {
+    const view = this.viewportContainer;
+    let press = null;
+    const cancel = () => {
+      clearTimeout(press?.timer);
+      press = null;
+    };
+
+    view.addEventListener("contextmenu", (e) => e.preventDefault());
+    view.addEventListener("pointerdown", (e) => {
+      if (this.isDrawing || this.isScanning || e.button !== 0 || e.target.closest("button")) return;
+      cancel();
+      press = { x: e.clientX, y: e.clientY };
+      press.timer = setTimeout(() => {
+        this.handleTap(press.x, press.y, true);
+        press = null;
+      }, LONG_PRESS_MS);
+    });
+    view.addEventListener("pointermove", (e) => {
+      if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > TAP_SLOP_PX) cancel();
+    });
+    view.addEventListener("pointercancel", cancel);
+    view.addEventListener("pointerleave", cancel);
+    view.addEventListener("pointerup", (e) => {
+      if (!press) return;
+      cancel();
+      this.handleTap(e.clientX, e.clientY, e.shiftKey);
+    });
+  }
+
+  handleTap(clientX, clientY, toggleAbsent) {
+    if (this.isDrawing || this.isScanning || !this.videoWidth) return;
+    const rect = this.overlay.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    if (px < 0 || px > rect.width || py < 0 || py > rect.height) return;
+
+    const x = (this.isMirror ? this.displayWidth - px : px) / this.scaleX;
+    const y = py / this.scaleY;
+    const hit = this.tracker.findAt(x, y, 16 / this.scaleX);
+
+    if (toggleAbsent) {
+      if (hit) hit.isExcluded = !hit.isExcluded;
+      return;
+    }
+    if (hit) {
+      this.tracker.remove(hit);
+      return;
+    }
+    const size = this.manualBoxSize();
+    this.tracker.addManualTrack(
+      Math.max(0, Math.min(x - size / 2, this.videoWidth - size)),
+      Math.max(0, Math.min(y - size / 2, this.videoHeight - size)),
+      size,
+      size
+    );
+  }
+
+  // 이미 인식된 얼굴들의 중간 크기에 맞춘다
+  manualBoxSize() {
+    const widths = this.tracker.getConfirmedTracks().map((t) => t.box.w).sort((a, b) => a - b);
+    return widths.length ? widths[Math.floor(widths.length / 2)] : Math.max(this.videoWidth, this.videoHeight) * 0.05;
   }
 
   stepInput(input, delta) {
@@ -623,17 +835,18 @@ class App {
     if (this.isDrawing) return;
     const candidates = this.tracker.getRaffleCandidates();
     this.pickCountInput.max = Math.max(1, candidates.length);
-    this.drawBtn.disabled = candidates.length < 1 || Number(this.pickCountInput.value) > candidates.length;
+    this.drawBtn.disabled = this.isScanning || candidates.length < 1 || Number(this.pickCountInput.value) > candidates.length;
   }
 
   setMode(mode) {
     const isCam = mode === "camera";
+    this.isCameraMode = isCam;
     this.$("cameraMode").classList.toggle("is-active", isCam);
     this.$("manualMode").classList.toggle("is-active", !isCam);
     this.$("modeCameraBtn").classList.toggle("is-active", isCam);
     this.$("modeManualBtn").classList.toggle("is-active", !isCam);
 
-    if (isCam && !this.stream) this.startCamera();
+    if (isCam && !this.camera.track) this.startCamera();
   }
 
   async init() {
@@ -641,9 +854,11 @@ class App {
     this.confidenceSlider.value = String(savedConf);
     this.confidenceVal.textContent = savedConf.toFixed(2);
 
-    const savedTile = localStorage.getItem("cfg_tile") || "2x2";
-    this.tileSelect.value = savedTile;
-    this.detector.tileMode = savedTile;
+    const savedDetail = localStorage.getItem("cfg_detail") || "auto";
+    this.detailSelect.value = savedDetail;
+    this.detector.detail = savedDetail;
+
+    this.expectedCount.value = localStorage.getItem("cfg_expected") || "30";
 
     const savedSpeed = localStorage.getItem("cfg_speed") || "normal";
     this.speedSelect.value = savedSpeed;
@@ -653,8 +868,23 @@ class App {
     this.preprocessBright.checked = savedPre;
     this.detector.usePreprocess = savedPre;
 
-    await this.detector.init(savedConf);
-    await this.startCamera();
+    requestAnimationFrame((t) => this.mainLoop(t));
+
+    // AI 엔진을 내려받는 동안에도 카메라 화면은 먼저 보여준다
+    const cameraReady = this.startCamera();
+    try {
+      await this.detector.init(savedConf);
+    } catch (err) {
+      console.error(err);
+      await cameraReady;
+      this.setCameraStatus(false, "AI 엔진을 불러오지 못했습니다. 인터넷 연결을 확인해주세요. (터치 등록은 가능)");
+      return;
+    }
+    await cameraReady;
+    // 준비 중에 민감도를 바꿨다면 반영
+    const conf = parseFloat(this.confidenceSlider.value);
+    if (conf !== savedConf) await this.detector.setConfidence(conf);
+    if (this.camera.track) this.setCameraStatus(true, this.describeCamera());
   }
 }
 

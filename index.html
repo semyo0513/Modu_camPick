@@ -37,6 +37,7 @@
       <div class="viewport-container" id="viewportContainer">
         <div class="viewport-screen" id="viewportScreen">
           <video id="video" autoplay playsinline muted></video>
+          <canvas id="freezeFrame" hidden></canvas>
           <canvas id="overlay"></canvas>
           <div id="flashOverlay" class="flash-overlay"></div>
         </div>
@@ -52,11 +53,13 @@
         </div>
 
         <div id="touchNotice" class="touch-notice">
-          👆 화면 <strong>터치</strong>: 학생 추가/삭제 | <strong>Shift+클릭</strong>: 결석자 제외 토글
+          👆 <strong>터치</strong>: 추가/삭제 | <strong>길게 누르기</strong>: 결석 표시
         </div>
 
+        <button id="switchCameraBtn" class="switch-camera-btn" type="button" aria-label="전면/후면 카메라 전환" hidden>🔄 카메라 전환</button>
+
         <div id="lowCountAlert" class="low-count-alert">
-          💡 인식 인원이 적습니다: 카메라를 높이고 정면 배치, 타일 3×2 모드를 시도하세요.
+          💡 학급 전체를 비추고 <strong>📸 학급 스캔</strong>을 누르면 뒷줄까지 인식합니다.
         </div>
 
         <div id="resultPanel" class="result-panel" hidden>
@@ -66,6 +69,17 @@
       </div>
 
       <aside class="control-panel">
+
+        <div class="tool-box">
+          <div class="scan-row">
+            <button id="scanBtn" class="scan-btn" type="button">📸 학급 스캔</button>
+            <div class="field">
+              <label for="expectedCount">재적 인원</label>
+              <input id="expectedCount" type="number" min="1" max="60" value="30" inputmode="numeric" />
+            </div>
+          </div>
+          <p id="scanStatus" class="scan-status" role="status"></p>
+        </div>
 
         <div class="field">
           <label for="deviceSelect">카메라 장치 선택</label>
@@ -77,18 +91,18 @@
           <button id="lockPositionsBtn" class="pill-btn" type="button" title="학생들이 움직여도 현재 박스 자리를 유지합니다">📌 위치 고정 (잠금)</button>
         </div>
 
-        <!-- 교실 30명 강제 인식 도구 -->
+        <!-- 좌석 수동 배치 도구 -->
         <div class="tool-box">
           <div class="tool-box-title">
-            <span>교실 30명 좌석 지원 도구</span>
+            <span>좌석 수동 배치 도구</span>
             <span style="font-size:10px; color:var(--ink-dim);">터치로 직접 추가 가능</span>
           </div>
           <div class="tool-btn-grid">
-            <button id="fill30Btn" class="action-btn" type="button" title="현재 감지된 학생을 보존하고 빈자리를 채워 30명을 완성합니다">
-              ➕ 30명 자동 채우기
+            <button id="fillBtn" class="action-btn" type="button" title="현재 감지된 학생을 보존하고 빈자리를 채워 재적 인원을 완성합니다">
+              ➕ 빈자리 자동 채우기
             </button>
-            <button id="grid30Btn" class="action-btn-sub" type="button" title="교실 5행 6열 책상 배열로 30개 자리를 일괄 배치합니다">
-              🏫 30명 좌석 일괄배치
+            <button id="gridBtn" class="action-btn-sub" type="button" title="6열 책상 배열로 재적 인원만큼 자리를 일괄 배치합니다">
+              🏫 좌석 일괄배치
             </button>
           </div>
           <button id="clearAllFacesBtn" class="link-btn" type="button">🗑️ 모든 얼굴 박스 초기화</button>
@@ -123,11 +137,12 @@
             </div>
 
             <div class="field">
-              <label for="tileSelect">분할 타일 탐지 (원거리 확대 모드)</label>
-              <select id="tileSelect">
-                <option value="1x1">1×1 단일 화면 (빠른 속도, 근거리)</option>
-                <option value="2x2" selected>2×2 분할 타일 (일반 교실 추천)</option>
-                <option value="3x2">3×2 고밀도 타일 (원거리 뒷자리 학생 최적화)</option>
+              <label for="detailSelect">실시간 미리보기 정밀도 (학급 스캔은 항상 최고 정밀)</label>
+              <select id="detailSelect">
+                <option value="auto" selected>자동 (기기 속도에 맞춤)</option>
+                <option value="fast">빠름 (근거리)</option>
+                <option value="balanced">균형</option>
+                <option value="fine">정밀 (원거리, 고사양 기기)</option>
               </select>
             </div>
 

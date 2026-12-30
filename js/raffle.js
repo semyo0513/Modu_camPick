@@ -2,7 +2,7 @@
    raffle.js · 박진감 넘치는 룰렛 추첨 엔진 및 연출
    - 지수 감속 룰렛 순회 애니메이션
    - 실시간 오디오 틱 & 당첨 팡파레/셔터음 동기화
-   - 당첨자 썸네일 크롭 및 화면 플래시
+   - 당첨자 확정 시 화면 플래시 콜백
    - 다인원 연속 추첨 시 각 라운드별 당첨자 확정 연출
    ============================================================ */
 
@@ -124,26 +124,6 @@ export class RaffleEngine {
     return winners;
   }
 
-  // 캡처된 원본 캔버스에서 특정 얼굴 썸네일 잘라내기
-  cropThumbnail(frameCanvas, track, outSize = 160) {
-    const out = document.createElement("canvas");
-    out.width = outSize;
-    out.height = outSize;
-    const ctx = out.getContext("2d");
-
-    // 얼굴 주변 40% 여백 포함
-    const padX = track.box.w * 0.4;
-    const padY = track.box.h * 0.4;
-    const sx = Math.max(0, track.box.x - padX);
-    const sy = Math.max(0, track.box.y - padY);
-    const sw = Math.min(frameCanvas.width - sx, track.box.w + padX * 2);
-    const sh = Math.min(frameCanvas.height - sy, track.box.h + padY * 2);
-
-    ctx.fillStyle = "#12161F";
-    ctx.fillRect(0, 0, outSize, outSize);
-    ctx.drawImage(frameCanvas, sx, sy, sw, sh, 0, 0, outSize, outSize);
-    return out.toDataURL("image/png");
-  }
 }
 
 export const raffleEngine = new RaffleEngine();

@@ -79,6 +79,23 @@ export function isSameFace(a, b) {
   return inter / (areaA + areaB - inter) > 0.35 || inter / Math.min(areaA, areaB) > 0.6;
 }
 
+// 큰 얼굴의 안쪽이나 바로 아래(목·상체)에 있는 훨씬 작은 박스는
+// 귀, 머리카락, 옷 주름을 얼굴로 착각한 것이다. 뒷사람은 몸에 가려 그 위치에 보일 수 없다.
+export function dropBodyParts(boxes) {
+  return boxes.filter((b) => {
+    const cx = b.x + b.w / 2;
+    const cy = b.y + b.h / 2;
+    return !boxes.some(
+      (big) =>
+        big.w * 0.5 > b.w &&
+        big.score > b.score &&
+        Math.abs(cx - (big.x + big.w / 2)) < big.w * 0.75 &&
+        cy > big.y &&
+        cy < big.y + big.h * 2.2
+    );
+  });
+}
+
 // 점수순으로 남기고 같은 얼굴의 중복 박스를 제거한다
 export function mergeBoxes(boxes) {
   const rank = (b) => b.score - (b.isCut ? 1 : 0);

@@ -21,6 +21,7 @@ export class FaceDetectionEngine {
 
     this.detail = "auto"; // "auto" | "fine" | "balanced" | "fast"
     this.autoLevel = 1; // LIVE_LEVELS 인덱스 (auto일 때 기기 속도에 맞춰 조절)
+    this.isCloseUp = false;
     this.usePreprocess = true;
   }
 
@@ -80,10 +81,14 @@ export class FaceDetectionEngine {
 
   // 실시간 미리보기용. 자동 모드에서는 기기 속도에 맞춰 정밀도를 조절한다.
   async detectLive(source) {
-    const level = this.detail === "auto" ? LIVE_LEVELS[this.autoLevel] : this.detail;
+    // 셀카처럼 얼굴이 크게 보이면 잘게 나눌 필요가 없으므로 빠르게 따라가는 데 집중한다
+    const autoLevel = this.isCloseUp ? "fast" : LIVE_LEVELS[this.autoLevel];
+    const level = this.detail === "auto" ? autoLevel : this.detail;
     const start = performance.now();
     const boxes = await this.run(source, LIVE_TILE_PX[level]);
     const elapsed = performance.now() - start;
+    this.isCloseUp = boxes.some((b) => b.w > Math.min(source.width, source.height) * 0.25);
+    if (level !== LIVE_LEVELS[this.autoLevel]) return boxes;
     if (elapsed > 700) this.autoLevel = Math.min(this.autoLevel + 1, LIVE_LEVELS.length - 1);
     else if (elapsed < 120) this.autoLevel = Math.max(this.autoLevel - 1, 0);
     return boxes;
